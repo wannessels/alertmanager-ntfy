@@ -6,10 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	urlpkg "net/url"
 	"strings"
 	"text/template"
+	"time"
 
 	"github.com/alexbakker/alertmanager-ntfy/internal/alertmanager"
 	"github.com/alexbakker/alertmanager-ntfy/internal/config"
@@ -52,6 +54,7 @@ func New(logger *zap.Logger, cfg *config.Config) *Server {
 			}
 			return []zapcore.Field{zap.String(keyRequestID, requestID.(string))}
 		}),
+		SkipPaths: []string{"/health"},
 	}))
 	e.Use(ginzap.RecoveryWithZap(logger, true))
 
@@ -90,6 +93,15 @@ func (s *Server) handleWebhook(c *gin.Context) {
 		logger = logger.With(zap.String(keyRequestID, requestID.(string)))
 	}
 	logger.Info("Handling webhook")
+
+	body, err := c.GetRawData()
+	if err != nil {
+		logger.Error("Failed to get raw request body", zap.Error(err))
+		c.Status(http.StatusBadRequest)
+		return
+	}
+	logger.Debug("Received webhook request", zap.String("body", string(body)))
+	c.Request.Body = io.NopCloser(bytes.NewBuffer(body))
 
 	var payload alertmanager.Payload
 	if err := json.NewDecoder(c.Request.Body).Decode(&payload); err != nil {
@@ -132,6 +144,33 @@ func (s *Server) forwardAlerts(logger *zap.Logger, payload *alertmanager.Payload
 }
 
 func (s *Server) forwardAlert(logger *zap.Logger, payload *alertmanager.Payload, alert *alertmanager.Alert) error {
+	isResolved := alert.Status == "resolved"
+	isDelete := isResolved && s.cfg.Ntfy.DeleteResolvedNotification
+
+	// If delete is enabled, we skip the update and just delete
+	if isDelete {
+		return s.deleteNotification(logger, alert, payload)
+	}
+
+	// Always update the notification first
+	if err := s.updateNotification(logger, payload, alert); err != nil {
+		return fmt.Errorf("update notification: %w", err)
+	}
+
+	// If clear is enabled, clear after a delay (non-blocking)
+	if isResolved && s.cfg.Ntfy.ClearResolvedNotification {
+		go func() {
+			time.Sleep(s.cfg.Ntfy.ClearDelay)
+			if err := s.clearNotification(logger, alert, payload); err != nil {
+				logger.Error("Failed to clear notification", zap.Error(err))
+			}
+		}()
+	}
+
+	return nil
+}
+
+func (s *Server) updateNotification(logger *zap.Logger, payload *alertmanager.Payload, alert *alertmanager.Alert) error {
 	tmplCtx := templateContext{Alert: alert, Payload: payload}
 
 	var titleBuf bytes.Buffer
@@ -225,11 +264,82 @@ func (s *Server) forwardAlert(logger *zap.Logger, payload *alertmanager.Payload,
 		req.Header.Set(headerName, headerValue)
 	}
 
+	return s.sendNtfyRequest(logger, req, description)
+}
+
+func (s *Server) clearNotification(logger *zap.Logger, alert *alertmanager.Alert, payload *alertmanager.Payload) error {
+	logger.Debug("Alert is resolved, clearing notification")
+
+	url, err := s.getUrl(alert, payload)
+	if err != nil {
+		return err
+	}
+	url.Path += "/clear"
+
+	req, err := http.NewRequest("PUT", url.String(), nil)
+	if err != nil {
+		return fmt.Errorf("clear http request: %w", err)
+	}
+
+	s.setAuthHeader(req)
+	return s.sendNtfyRequest(logger, req, "")
+}
+
+func (s *Server) deleteNotification(logger *zap.Logger, alert *alertmanager.Alert, payload *alertmanager.Payload) error {
+	logger.Debug("Alert is resolved, deleting notification")
+
+	url, err := s.getUrl(alert, payload)
+	if err != nil {
+		return err
+	}
+
+	req, err := http.NewRequest("DELETE", url.String(), nil)
+	if err != nil {
+		return fmt.Errorf("delete http request: %w", err)
+	}
+
+	s.setAuthHeader(req)
+	return s.sendNtfyRequest(logger, req, "")
+}
+
+func (s *Server) setAuthHeader(req *http.Request) {
+	if s.cfg.Ntfy.Auth == nil {
+		return
+	}
+	if s.cfg.Ntfy.Auth.BasicAuth.Valid() {
+		req.SetBasicAuth(s.cfg.Ntfy.Auth.BasicAuth.Username, s.cfg.Ntfy.Auth.BasicAuth.Password)
+	} else if s.cfg.Ntfy.Auth.Token != nil && *s.cfg.Ntfy.Auth.Token != "" {
+		req.Header.Add("Authorization", "Bearer "+*s.cfg.Ntfy.Auth.Token)
+	}
+}
+
+func (s *Server) sendNtfyRequest(logger *zap.Logger, req *http.Request, description string) error {
+	headers := req.Header.Clone()
+	if headers.Get("Authorization") != "" {
+		headers.Set("Authorization", "<redacted>")
+	}
+
+	logFields := []zap.Field{
+		zap.String("method", req.Method),
+		zap.String("url", req.URL.String()),
+		zap.Any("headers", headers),
+	}
+	if req.Method == "POST" {
+		logFields = append(logFields, zap.String("body", description))
+	}
+	logger.Debug("Sending alert to ntfy", logFields...)
+
 	res, err := s.http.Do(req)
 	if err != nil {
 		return fmt.Errorf("http request: %w", err)
 	}
 	defer res.Body.Close()
+
+	bodyBytes, _ := io.ReadAll(res.Body)
+	logger.Debug("Received response from ntfy",
+		zap.Int("status_code", res.StatusCode),
+		zap.String("body", string(bodyBytes)),
+	)
 
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
 		return fmt.Errorf("http %d, %s", res.StatusCode, http.StatusText(res.StatusCode))
@@ -257,7 +367,11 @@ func (s *Server) getUrl(alert *alertmanager.Alert, payload *alertmanager.Payload
 		return nil, errors.New("topic is empty")
 	}
 
-	url.Path, err = urlpkg.JoinPath(url.Path, topic)
+	if s.cfg.Ntfy.UpdateExistingNotification {
+		url.Path, err = urlpkg.JoinPath(url.Path, topic, alert.Fingerprint)
+	} else {
+		url.Path, err = urlpkg.JoinPath(url.Path, topic)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("url path join: %w", err)
 	}

@@ -46,6 +46,21 @@ http:
     password: "verysecure"
 ntfy:
   baseurl: https://ntfy.sh
+  # Updates the existing notification when an alert is resolved
+  # instead of creating a new resolved notification.
+  # Note: you can easily hit the ntfy rate limits with this, so it's a good
+  # idea to set `visitor-request-limit-burst: 1000` in ntfy config (adjust the
+  # number based on your notification volumes).
+  updateExistingNotification: true
+  # Only takes effect if updateExistingNotification is `true`.
+  # Whether to clear the notification once the alert is resolved.
+  clearResolvedNotification: true
+  # The delay between updating a notification to resolved and clearing it.
+  # Must be between 10s and 24h.
+  clearDelay: 10s
+  # Whether to delete the notification once the alert is resolved.
+  # This is mutually exclusive with clearResolvedNotification.
+  deleteResolvedNotification: false
   auth:
     basic:
       username: "admin"
