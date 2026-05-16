@@ -86,6 +86,18 @@ ntfy:
         {{ if eq .Status "resolved" }}Resolved: {{ end }}{{ index .Annotations "summary" }}
       description: |
         {{ index .Annotations "description" }}
+      # ntfy actions (https://docs.ntfy.sh/publish/#action-buttons).
+      # The `url` field is a Go template and the optional `condition`
+      # is a gval expression evaluated against the alert payload.
+      actions:
+        - action: view
+          label: Dashboard
+          url: "{{ .GeneratorURL }}"
+          condition: GeneratorURL != ""
+        - action: view
+          label: Runbook
+          url: '{{ index .Annotations "runbook_url" }}'
+          condition: status == "firing" && annotations["runbook_url"] != ""
       headers:
         X-Click: |
           {{ .GeneratorURL }}

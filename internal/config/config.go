@@ -29,11 +29,19 @@ type Templates struct {
 	Title       *Template            `yaml:"title"`
 	Description *Template            `yaml:"description"`
 	Headers     map[string]*Template `yaml:"headers"`
+	Actions     []Action             `yaml:"actions"`
 }
 
 type Tag struct {
 	Tag       string      `yaml:"tag"`
 	Condition *Expression `yaml:"condition"`
+}
+
+type Action struct {
+	Action    string      `yaml:"action"`
+	Label     string      `yaml:"label"`
+	URL       string      `yaml:"url"`
+	Condition *Expression `yaml:"condition,omitempty"`
 }
 
 type BasicAuth struct {

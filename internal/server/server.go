@@ -32,6 +32,12 @@ type Server struct {
 	http   *http.Client
 }
 
+type ntfyAction struct {
+	Action string `json:"action"`
+	Label  string `json:"label"`
+	URL    string `json:"url"`
+}
+
 func New(logger *zap.Logger, cfg *config.Config) *Server {
 	gin.SetMode(gin.ReleaseMode)
 	e := gin.New()
@@ -239,6 +245,57 @@ func (s *Server) updateNotification(logger *zap.Logger, payload *alertmanager.Pa
 	if len(tags) > 0 {
 		req.Header.Set("X-Tags", strings.Join(tags, tagSeparator))
 	}
+
+	if len(s.cfg.Ntfy.Notification.Templates.Actions) > 0 {
+		var validActions []ntfyAction
+		for _, actionConfig := range s.cfg.Ntfy.Notification.Templates.Actions {
+			if actionConfig.Condition != nil {
+				match, err := actionConfig.Condition.Evaluable.EvalBool(context.Background(), exprMap(alert, payload))
+				if err != nil {
+					logger.Warn("Action condition expression evaluation failed, skipping action",
+						zap.String("action", actionConfig.Label),
+						zap.String("expression", actionConfig.Condition.Text),
+						zap.Error(err))
+					continue
+				}
+				if !match {
+					continue
+				}
+			}
+
+			urlTmpl, err := template.New("url").Option("missingkey=zero").Parse(actionConfig.URL)
+			if err != nil {
+				logger.Warn("Invalid action URL template, skipping action",
+					zap.String("action", actionConfig.Label),
+					zap.Error(err))
+				continue
+			}
+
+			var urlBuf bytes.Buffer
+			if err := urlTmpl.Execute(&urlBuf, &tmplCtx); err != nil {
+				logger.Warn("Failed to render action URL template, skipping action",
+					zap.String("action", actionConfig.Label),
+					zap.Error(err))
+				continue
+			}
+
+			validActions = append(validActions, ntfyAction{
+				Action: actionConfig.Action,
+				Label:  actionConfig.Label,
+				URL:    strings.TrimSpace(urlBuf.String()),
+			})
+		}
+
+		if len(validActions) > 0 {
+			jsonActions, err := json.Marshal(validActions)
+			if err != nil {
+				logger.Warn("Failed to marshal actions, sending notification without actions", zap.Error(err))
+			} else {
+				req.Header.Set("X-Actions", string(jsonActions))
+			}
+		}
+	}
+
 	if s.cfg.Ntfy.Notification.Priority != nil {
 		priority, err := evalStringExpr(s.cfg.Ntfy.Notification.Priority, alert, payload)
 		if err != nil {
