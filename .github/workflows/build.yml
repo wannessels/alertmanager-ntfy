@@ -34,6 +34,9 @@ jobs:
   container:
     needs: check
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
     env:
       PLATFORMS: linux/amd64,linux/arm64
       IMAGE_NAME: ghcr.io/${{ github.repository }}
